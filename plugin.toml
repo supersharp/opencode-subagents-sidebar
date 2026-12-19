@@ -1,0 +1,9 @@
+id = "subagents-sidebar"
+name = "Subagents Sidebar"
+version = "0.4.0"
+contract = "1.22"
+entry = "init.ts"
+description = "Open subagent sessions as native side-panel tabs in OpenCode Desktop with a full conversation view."
+
+[[stores]]
+name = "open-in-sidebar"
