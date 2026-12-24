@@ -1,12 +1,32 @@
 import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
 
+type SessionModel = {
+  id?: string
+  providerID?: string
+  variant?: string
+}
+
+type SessionTokens = {
+  input?: number
+  output?: number
+  reasoning?: number
+  cache?: {
+    read?: number
+    write?: number
+  }
+}
+
 type SessionSummary = {
   id: string
   title?: string
   parentID?: string
   status?: string
   outcome?: string
+  agent?: string
+  model?: SessionModel
+  tokens?: SessionTokens
+  cost?: number
   time?: {
     created?: number
     updated?: number
@@ -14,6 +34,9 @@ type SessionSummary = {
     idle?: number
   }
 }
+
+type ListFilter = "all" | "running" | "done"
+type CardStatus = "running" | "succeeded" | "failed" | "interrupted" | "idle"
 
 type ToolState = {
   status?: string
@@ -102,6 +125,7 @@ export default plugin.defineWindow((ctx) => {
 
   let lastParentId: string | null = Sessions.Routed?.()?.id ?? null
   let redirecting = false
+  let listFilter: ListFilter = "all"
 
   let allSessions: SessionSummary[] = []
   let loadingSessions = false
@@ -144,6 +168,124 @@ export default plugin.defineWindow((ctx) => {
     if (busy > 0 && busy > idle) return true
     const st = (s.status ?? "").toLowerCase()
     return st === "running" || st === "busy" || st === "pending"
+  }
+
+  function cardStatus(s: SessionSummary): CardStatus {
+    if (isRunning(s)) return "running"
+    const outcome = (s.outcome ?? "").toLowerCase()
+    if (outcome === "succeeded" || outcome === "success" || outcome === "completed") return "succeeded"
+    if (outcome === "failed" || outcome === "error") return "failed"
+    if (outcome === "interrupted" || outcome === "cancelled" || outcome === "canceled" || outcome === "aborted") {
+      return "interrupted"
+    }
+    return "idle"
+  }
+
+  function statusLabel(status: CardStatus): string {
+    switch (status) {
+      case "running":
+        return "Running"
+      case "succeeded":
+        return "Done"
+      case "failed":
+        return "Failed"
+      case "interrupted":
+        return "Interrupted"
+      default:
+        return "Idle"
+    }
+  }
+
+  function statusColor(status: CardStatus) {
+    switch (status) {
+      case "running":
+        return "status-info"
+      case "succeeded":
+        return "status-success"
+      case "failed":
+        return "status-danger"
+      case "interrupted":
+        return "status-warning"
+      default:
+        return "text-weak"
+    }
+  }
+
+  function statusBackground(status: CardStatus) {
+    switch (status) {
+      case "running":
+        return "status-info-bg"
+      case "succeeded":
+        return "status-success-bg"
+      case "failed":
+        return "status-danger-bg"
+      case "interrupted":
+        return "status-warning-bg"
+      default:
+        return "surface-2"
+    }
+  }
+
+  function trimmedNumber(value: number, digits: number): string {
+    const text = value.toFixed(digits)
+    return text.includes(".") ? text.replace(/\.?0+$/, "") : text
+  }
+
+  function formatTokens(value: number): string {
+    if (!Number.isFinite(value) || value <= 0) return "0"
+    if (value >= 1_000_000_000) return `${trimmedNumber(value / 1_000_000_000, 2)}B`
+    if (value >= 1_000_000) return `${trimmedNumber(value / 1_000_000, 1)}M`
+    if (value >= 1_000) return `${trimmedNumber(value / 1_000, 1)}k`
+    return String(Math.round(value))
+  }
+
+  function formatCost(value: number | undefined): string {
+    if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return "$0"
+    if (value < 0.0001) return "<$0.0001"
+    const digits = value < 1 ? 4 : 2
+    return `$${trimmedNumber(value, digits)}`
+  }
+
+  function formatElapsed(milliseconds: number): string {
+    const seconds = Math.max(0, Math.floor(milliseconds / 1000))
+    if (seconds < 60) return `${seconds}s`
+    const minutes = Math.floor(seconds / 60)
+    if (minutes < 60) return `${minutes}m ${String(seconds % 60).padStart(2, "0")}s`
+    const hours = Math.floor(minutes / 60)
+    return `${hours}h ${String(minutes % 60).padStart(2, "0")}m`
+  }
+
+  function formatAgo(timestamp: number | undefined, now: number): string {
+    if (!timestamp) return ""
+    const diff = Math.max(0, now - timestamp)
+    if (diff < 30_000) return "just now"
+    if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`
+    if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h ago`
+    return `${Math.floor(diff / 86_400_000)}d ago`
+  }
+
+  function usageTotal(s: SessionSummary): number {
+    const tokens = s.tokens
+    if (!tokens) return 0
+    return (
+      (tokens.input ?? 0) +
+      (tokens.output ?? 0) +
+      (tokens.reasoning ?? 0) +
+      (tokens.cache?.read ?? 0) +
+      (tokens.cache?.write ?? 0)
+    )
+  }
+
+  function modelReference(s: SessionSummary): string {
+    const model = s.model
+    if (!model?.id) return ""
+    const base = model.id.replace(/^.*\//, "")
+    return model.variant ? `${base}#${model.variant}` : base
+  }
+
+  function fullTitle(s: SessionSummary): string {
+    const raw = (s.title ?? "").trim()
+    return raw || s.id.slice(0, 12)
   }
 
   function titleForSessionId(id: string): string {
@@ -963,44 +1105,303 @@ export default plugin.defineWindow((ctx) => {
     )
   }
 
-  function renderSubagentList(view: PluginView, props: { sessionId?: string }) {
-    const ownerId = props?.sessionId ?? getActiveParentId()
-    const children = getChildren(ownerId)
+  function renderSubagentCard(child: SessionSummary, ownerId: string | null, view: PluginView, now: number) {
+    const status = cardStatus(child)
+    const metaNodes: any[] = []
+    if (child.agent) {
+      metaNodes.push(
+        ui.badge({
+          key: `${child.id}-agent`,
+          text: child.agent,
+          variant: "neutral",
+          mono: true,
+        }),
+      )
+    }
+    const model = modelReference(child)
+    if (model) {
+      const fullModel = [child.model?.providerID, child.model?.id].filter(Boolean).join("/")
+      const modelHelp = `${fullModel}${child.model?.variant ? "#" + child.model.variant : ""}`
+      metaNodes.push(
+        ui.text(model, {
+          key: `${child.id}-model`,
+          size: 11,
+          color: "text-weak",
+          noWrap: true,
+          truncate: true,
+          shrink: true,
+          minW: 0,
+          grow: 1,
+          help: modelHelp,
+        }),
+      )
+    }
+
+    const statNodes: any[] = [
+      ui.text(statusLabel(status), {
+        key: `${child.id}-status`,
+        size: 11,
+        weight: "medium",
+        color: statusColor(status),
+        noWrap: true,
+      }),
+    ]
+    const tokens = usageTotal(child)
+    if (tokens > 0) {
+      statNodes.push(
+        ui.text("·", { key: `${child.id}-sep-1`, size: 11, color: "text-faint" }),
+        ui.text(`${formatTokens(tokens)} tok`, {
+          key: `${child.id}-tokens`,
+          size: 11,
+          color: "text-weaker",
+          tabular: true,
+          noWrap: true,
+        }),
+      )
+    }
+    if (typeof child.cost === "number") {
+      statNodes.push(
+        ui.text("·", { key: tokens > 0 ? `${child.id}-sep-2` : `${child.id}-sep-1`, size: 11, color: "text-faint" }),
+        ui.text(formatCost(child.cost), {
+          key: `${child.id}-cost`,
+          size: 11,
+          color: "text-weaker",
+          tabular: true,
+          noWrap: true,
+        }),
+      )
+    }
+    const when =
+      status === "running"
+        ? `${formatElapsed(now - (child.time?.created ?? now))} elapsed`
+        : formatAgo(child.time?.updated ?? child.time?.created, now)
+    if (when) {
+      statNodes.push(
+        ui.text("·", { key: `${child.id}-sep-3`, size: 11, color: "text-faint" }),
+        ui.text(when, {
+          key: `${child.id}-when`,
+          size: 11,
+          color: "text-weaker",
+          noWrap: true,
+        }),
+      )
+    }
+
+    const indicator = ui.col(
+      {
+        key: `${child.id}-indicator`,
+        w: 26,
+        h: 26,
+        radius: 8,
+        center: true,
+        fill: statusBackground(status),
+        shrink: false,
+      },
+      status === "running"
+        ? [ui.loader({ key: `${child.id}-spinner`, size: 13 })]
+        : [ui.box({ key: `${child.id}-dot`, w: 8, h: 8, radius: 4, fill: statusColor(status) })],
+    )
+
+    const content: any[] = [
+      ui.row({ key: `${child.id}-title-row`, w: "full", align: "start", gap: 8 }, [
+        ui.text(fullTitle(child), {
+          key: `${child.id}-title`,
+          size: 13,
+          weight: "semibold",
+          color: "text-strong",
+          grow: 1,
+          shrink: true,
+          minW: 0,
+          wrap: true,
+          maxLines: 2,
+        }),
+        ui.icon("arrow-up-right", {
+          key: `${child.id}-open`,
+          size: 14,
+          color: "icon-weaker",
+          hoverGroupColor: "icon-strong",
+          shrink: false,
+        }),
+      ]),
+    ]
+    if (metaNodes.length) {
+      content.push(ui.row({ key: `${child.id}-meta`, w: "full", align: "center", gap: 6 }, metaNodes))
+    }
+    content.push(ui.row({ key: `${child.id}-stats`, w: "full", align: "center", gap: 6, wrap: true }, statNodes))
+    if (status === "running") {
+      content.push(
+        ui.progressBar({
+          key: `${child.id}-progress`,
+          w: "full",
+          height: 3,
+          indeterminate: true,
+          tone: "accent",
+          label: `${fullTitle(child)} running`,
+        }),
+      )
+    }
+
     return ui.col(
       {
+        key: child.id,
         w: "full",
-        h: "full",
-        fill: "bg-base",
-        gap: 0,
+        gap: 8,
+        px: 12,
+        py: 10,
+        fill: "surface-1",
+        hover: "surface-hover",
+        press: "surface-press",
+        hoverTransition: "default",
+        hoverGroup: true,
+        border: "border-weak",
+        borderWidth: 1,
+        radius: 10,
+        role: "button",
+        focusable: true,
+        label: `${fullTitle(child)} — ${statusLabel(status)}`,
+        onPress: view.Handler(() => openSubagentTab(child.id, ownerId ?? undefined)),
       },
       [
+        ui.row({ key: `${child.id}-card-row`, w: "full", align: "start", gap: 10 }, [
+          indicator,
+          ui.col({ key: `${child.id}-content`, grow: 1, shrink: true, minW: 0, gap: 4 }, content),
+        ]),
+      ],
+    )
+  }
+
+  function renderSubagentList(view: PluginView, props: { sessionId?: string }) {
+    const ownerId = props?.sessionId ?? getActiveParentId()
+    const allChildren = getChildren(ownerId)
+    const statuses = allChildren.map(cardStatus)
+    const runningCount = statuses.filter((status) => status === "running").length
+    const succeededCount = statuses.filter((status) => status === "succeeded").length
+    const failedCount = statuses.filter((status) => status === "failed").length
+    const interruptedCount = statuses.filter((status) => status === "interrupted").length
+    const doneCount = allChildren.length - runningCount
+    const visible = allChildren
+      .filter((child) => {
+        if (listFilter === "running") return isRunning(child)
+        if (listFilter === "done") return !isRunning(child)
+        return true
+      })
+      .sort((a, b) => {
+        const aRunning = isRunning(a) ? 1 : 0
+        const bRunning = isRunning(b) ? 1 : 0
+        if (aRunning !== bRunning) return bRunning - aRunning
+        return (b.time?.updated ?? b.time?.created ?? 0) - (a.time?.updated ?? a.time?.created ?? 0)
+      })
+    const now = Date.now()
+
+    const summaryBadges: any[] = []
+    if (runningCount > 0) {
+      summaryBadges.push(
+        ui.badge({ key: "subagents-summary-running", text: `${runningCount} running`, variant: "accent" }),
+      )
+    }
+    if (succeededCount > 0) {
+      summaryBadges.push(
+        ui.badge({ key: "subagents-summary-done", text: `${succeededCount} done`, variant: "success" }),
+      )
+    }
+    if (failedCount > 0) {
+      summaryBadges.push(
+        ui.badge({ key: "subagents-summary-failed", text: `${failedCount} failed`, variant: "danger" }),
+      )
+    }
+    if (interruptedCount > 0) {
+      summaryBadges.push(
+        ui.badge({
+          key: "subagents-summary-interrupted",
+          text: `${interruptedCount} interrupted`,
+          variant: "warning",
+        }),
+      )
+    }
+    if (!summaryBadges.length && allChildren.length > 0) {
+      summaryBadges.push(
+        ui.badge({ key: "subagents-summary-idle", text: `${allChildren.length} idle`, variant: "neutral" }),
+      )
+    }
+
+    const headerChildren: any[] = [
+      ui.row({ key: "subagents-header-title", w: "full", align: "center", gap: 8 }, [
+        ui.text("Subagents", { key: "subagents-heading", size: 16, weight: "semibold", color: "text-strong" }),
+        ui.badge({ key: "subagents-total", text: String(allChildren.length), variant: "neutral" }),
+      ]),
+    ]
+    if (summaryBadges.length) {
+      headerChildren.push(
+        ui.row({ key: "subagents-header-summary", w: "full", align: "center", gap: 6, wrap: true }, summaryBadges),
+      )
+    }
+    if (allChildren.length > 0) {
+      headerChildren.push(
+        ui.tabs({
+          key: "subagents-filter",
+          items: [
+            { id: "all", label: "All", badge: String(allChildren.length) },
+            { id: "running", label: "Running", badge: String(runningCount) },
+            { id: "done", label: "Done", badge: String(doneCount) },
+          ],
+          value: listFilter,
+          variant: "pill",
+          size: "small",
+          onChange: view.Handler((event: any) => {
+            const value = String(event?.value ?? event?.id ?? "")
+            if (value !== "all" && value !== "running" && value !== "done") return
+            listFilter = value
+            changed.Fire()
+          }),
+        }),
+      )
+    }
+
+    const emptyState =
+      allChildren.length === 0
+        ? ui.col({ key: "subagents-empty", w: "full", align: "center", gap: 6, px: 20, py: 28 }, [
+            ui.icon("bullet-list", { key: "subagents-empty-icon", size: 22, color: "icon-weaker" }),
+            ui.text("No subagents yet", {
+              key: "subagents-empty-title",
+              size: 13,
+              weight: "semibold",
+              color: "text-strong",
+            }),
+            ui.text("When the main agent delegates work, each subagent session will appear here.", {
+              key: "subagents-empty-body",
+              size: 12,
+              color: "text-weak",
+              wrap: true,
+              textAlign: "center",
+            }),
+          ])
+        : ui.col({ key: "subagents-filter-empty", w: "full", align: "center", gap: 4, px: 20, py: 24 }, [
+            ui.text(listFilter === "running" ? "No running subagents" : "No finished subagents", {
+              key: "subagents-filter-empty-text",
+              size: 12,
+              color: "text-weak",
+            }),
+          ])
+
+    const body = visible.length ? visible.map((child) => renderSubagentCard(child, ownerId, view, now)) : [emptyState]
+
+    return ui.col(
+      { key: "subagents-list-root", w: "full", h: "full", grow: 1, minH: 0, fill: "bg-base", gap: 0 },
+      [
+        ui.col({ key: "subagents-list-header", w: "full", px: 14, pt: 12, pb: 10, gap: 9 }, headerChildren),
+        ui.divider({ key: "subagents-list-divider", w: "full" }),
         ui.col(
           {
+            key: "subagents-list-scroll",
             w: "full",
             grow: 1,
+            minH: 0,
             scrollY: true,
             px: 12,
-            py: 10,
-            gap: 6,
+            py: 12,
+            gap: 8,
           },
-          [
-            ui.text(
-              children.length === 1 ? "1 subagent session" : `${children.length} subagent sessions`,
-              { size: 12, color: "text-weak" },
-            ),
-            ...(children.length === 0
-              ? [ui.text("No subagent sessions for this session yet.", { size: 12, color: "text-weak" })]
-              : children.map((child) =>
-                  ui.button({
-                    key: child.id,
-                    text: `${isRunning(child) ? "[running] " : ""}${shortTitle(child)}`,
-                    size: "small",
-                    variant: "ghost",
-                    w: "full",
-                    onPress: view.Handler(() => openSubagentTab(child.id, ownerId ?? undefined)),
-                  }),
-                )),
-          ],
+          body,
         ),
       ],
     )
